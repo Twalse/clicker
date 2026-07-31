@@ -9,23 +9,22 @@ class MacroApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Продвинутый Макрос-бот")
-        self.root.geometry("450x350")
+        self.root.geometry("480x350")
         self.root.resizable(False, False)
 
         # --- Внутренние переменные состояния ---
         self.filepath = ""
         self.macros = []        # Список списков клавиш (каждая строка из файла)
-        self.all_keys = []      # Все клавиши из файла подряд (для обычного режима)
-        self.current_line = 0   # Индекс текущего макроса (для цикличного режима)
+        self.current_line = 0   # Индекс текущего макроса (для продолжения с места остановки)
 
         self.running = False    # Статус работы макроса
-        self.current_hotkey = "" # Текущая установленная горячая клавиша
+        self.current_start_hotkey = ""
+        self.current_stop_hotkey = ""
 
         # Настройка интерфейса
         self.setup_ui()
 
         # Запуск фонового потока для выполнения нажатий
-        # Daemon-поток завершится автоматически при закрытии программы
         self.macro_thread = threading.Thread(target=self.macro_worker, daemon=True)
         self.macro_thread.start()
 
@@ -41,36 +40,39 @@ class MacroApp:
         self.file_label = tk.Label(file_frame, text="Файл не выбран", fg="gray")
         self.file_label.pack(side=tk.LEFT, padx=10)
 
-        # 2. Блок настройки горячей клавиши
+        # 2. Блок настройки горячих клавиш
         hotkey_frame = tk.Frame(self.root)
         hotkey_frame.pack(pady=10, fill=tk.X, padx=15)
 
-        tk.Label(hotkey_frame, text="Горячая клавиша:").pack(side=tk.LEFT)
-        self.hotkey_var = tk.StringVar(value="Home")
-        # Combobox позволяет как выбрать из списка, так и вписать свою клавишу
-        self.hotkey_entry = ttk.Combobox(
+        tk.Label(hotkey_frame, text="Старт:").grid(row=0, column=0, sticky="e")
+        self.start_hotkey_var = tk.StringVar(value="Home")
+        self.start_hotkey_entry = ttk.Combobox(
             hotkey_frame,
-            textvariable=self.hotkey_var,
+            textvariable=self.start_hotkey_var,
             values=["Home", "End", "Insert", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"],
-            width=15
+            width=8
         )
-        self.hotkey_entry.pack(side=tk.LEFT, padx=10)
-        tk.Button(hotkey_frame, text="Применить", command=self.apply_hotkey).pack(side=tk.LEFT)
+        self.start_hotkey_entry.grid(row=0, column=1, padx=5)
 
-        # 3. Блок выбора режима работы
-        mode_frame = tk.Frame(self.root)
-        mode_frame.pack(pady=10, fill=tk.X, padx=15)
-
-        tk.Label(mode_frame, text="Режим работы:").pack(side=tk.LEFT)
-        self.mode_var = tk.StringVar(value="Обычный (по порядку)")
-        self.mode_cb = ttk.Combobox(
-            mode_frame,
-            textvariable=self.mode_var,
-            values=["Обычный (по порядку)", "Перебор макросов (цикличный)"],
-            state="readonly",
-            width=30
+        tk.Label(hotkey_frame, text="Стоп:").grid(row=0, column=2, sticky="e", padx=(10, 0))
+        self.stop_hotkey_var = tk.StringVar(value="End")
+        self.stop_hotkey_entry = ttk.Combobox(
+            hotkey_frame,
+            textvariable=self.stop_hotkey_var,
+            values=["Home", "End", "Insert", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"],
+            width=8
         )
-        self.mode_cb.pack(side=tk.LEFT, padx=10)
+        self.stop_hotkey_entry.grid(row=0, column=3, padx=5)
+
+        tk.Button(hotkey_frame, text="Применить", command=self.apply_hotkeys).grid(row=0, column=4, padx=10)
+
+        # 3. Блок памяти макроса (где остановились)
+        memory_frame = tk.Frame(self.root)
+        memory_frame.pack(pady=10, fill=tk.X, padx=15)
+
+        tk.Label(memory_frame, text="Память (следующая строка):").pack(side=tk.LEFT)
+        self.memory_label = tk.Label(memory_frame, text="Нет данных", fg="blue", font=("Arial", 10, "bold"))
+        self.memory_label.pack(side=tk.LEFT, padx=10)
 
         # 4. Блок настройки задержки
         delay_frame = tk.Frame(self.root)
@@ -82,7 +84,7 @@ class MacroApp:
 
         # 5. Статусная строка
         status_frame = tk.Frame(self.root)
-        status_frame.pack(pady=25, fill=tk.X, padx=15)
+        status_frame.pack(pady=20, fill=tk.X, padx=15)
 
         self.status_label = tk.Label(status_frame, text="Остановлен", font=("Arial", 12, "bold"), fg="red")
         self.status_label.pack()
@@ -92,14 +94,12 @@ class MacroApp:
         path = filedialog.askopenfilename(filetypes=[("Text Files", "*.txt")])
         if path:
             self.filepath = path
-            # Показываем только имя файла, а не весь путь
             self.file_label.config(text=path.split('/')[-1])
             self.load_macros()
 
     def load_macros(self):
         """Парсит TXT файл, очищает от пробелов и пустых строк."""
         self.macros = []
-        self.all_keys = []
         self.current_line = 0
 
         try:
@@ -107,126 +107,152 @@ class MacroApp:
                 for line in f:
                     line = line.strip()
                     if not line:
-                        continue  # Игнорируем пустые строки
+                        continue
 
-                    # Разбиваем строку по запятой и убираем пробелы у каждой клавиши
                     keys = [k.strip() for k in line.split(',')]
-                    # Отфильтровываем случайно образовавшиеся пустые элементы
                     keys = [k for k in keys if k]
 
                     if keys:
                         self.macros.append(keys)
-                        self.all_keys.extend(keys)
 
             if not self.macros:
                 messagebox.showwarning("Внимание", "Файл пуст или не содержит корректных макросов.")
                 self.file_label.config(text="Файл пуст")
+                self.update_memory("Нет данных")
             else:
-                # Сбрасываем статус, если файл успешно загружен
                 self.running = False
                 self.update_status("Остановлен", "red")
+                self.update_memory(f"Строка 1 из {len(self.macros)}")
 
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось прочитать файл:\n{e}")
 
-    def apply_hotkey(self):
-        """Устанавливает глобальный хук на указанную клавишу."""
-        hotkey = self.hotkey_var.get().strip()
-        if not hotkey:
-            messagebox.showwarning("Внимание", "Укажите горячую клавишу.")
+    def apply_hotkeys(self):
+        """Устанавливает глобальные хуки на старт и стоп."""
+        start_hk = self.start_hotkey_var.get().strip()
+        stop_hk = self.stop_hotkey_var.get().strip()
+
+        if not start_hk or not stop_hk:
+            messagebox.showwarning("Внимание", "Укажите обе горячие клавиши.")
+            return
+        if start_hk.lower() == stop_hk.lower():
+            messagebox.showwarning("Внимание", "Клавиши старта и стопа должны различаться.")
             return
 
-        # Удаляем предыдущий бинд, если он был
-        if self.current_hotkey:
-            try:
-                keyboard.remove_hotkey(self.current_hotkey)
-            except Exception:
-                pass
+        # Удаляем предыдущие бинды
+        if self.current_start_hotkey:
+            try: keyboard.remove_hotkey(self.current_start_hotkey)
+            except Exception: pass
+        if self.current_stop_hotkey:
+            try: keyboard.remove_hotkey(self.current_stop_hotkey)
+            except Exception: pass
 
         try:
-            # Привязываем функцию toggle_macro к новой кнопке
-            keyboard.add_hotkey(hotkey, self.toggle_macro)
-            self.current_hotkey = hotkey
-            messagebox.showinfo("Успех", f"Горячая клавиша '{hotkey}' успешно установлена.")
+            keyboard.add_hotkey(start_hk, self.start_macro)
+            self.current_start_hotkey = start_hk
+
+            keyboard.add_hotkey(stop_hk, self.stop_macro)
+            self.current_stop_hotkey = stop_hk
+
+            messagebox.showinfo("Успех", f"Старт: '{start_hk}', Стоп: '{stop_hk}' установлены.")
         except Exception as e:
-            messagebox.showerror("Ошибка", f"Не удалось установить горячую клавишу (возможно неверное название):\n{e}")
+            messagebox.showerror("Ошибка", f"Не удалось установить клавиши:\n{e}")
 
-    def toggle_macro(self):
-        """Функция-переключатель, вызываемая при нажатии горячей клавиши."""
+    def start_macro(self):
+        """Запуск выполнения (ровно 3 строки)."""
         if not self.macros:
-            return  # Если файл не загружен, ничего не делаем
+            return
+        if not self.running:
+            self.running = True
+            # Обновление UI происходит из рабочего потока
 
-        self.running = not self.running
-
+    def stop_macro(self):
+        """Принудительная остановка макроса."""
         if self.running:
-            # Макрос запускается
-            mode = self.mode_var.get()
-            if "Перебор" in mode:
-                self.update_status(f"Работает. Активен макрос №{self.current_line + 1}", "green")
-            else:
-                self.update_status("Работает. Обычный режим", "green")
-        else:
-            # Макрос останавливается
-            self.update_status("Остановлен", "red")
-
-            mode = self.mode_var.get()
-            if "Перебор" in mode:
-                # Если режим цикличный, при остановке переключаемся на следующую строку макроса
-                self.current_line = (self.current_line + 1) % len(self.macros)
+            self.running = False
+            self.update_status("Остановлен пользователем", "red")
+            self.update_memory(f"Очередь: Строка {self.current_line + 1} из {len(self.macros)}")
 
     def update_status(self, text, color):
-        """Потокобезопасное обновление статусного текста в GUI."""
-        # Используем after для обновления UI из других потоков
+        """Потокобезопасное обновление статуса."""
         self.root.after(0, lambda: self.status_label.config(text=text, fg=color))
 
+    def update_memory(self, text):
+        """Потокобезопасное обновление памяти (какая строка будет следующей)."""
+        self.root.after(0, lambda: self.memory_label.config(text=text))
+
+    def smart_sleep(self, delay_s):
+        """Умный сон с возможностью мгновенного прерывания."""
+        steps = int(delay_s / 0.01)
+        rem = delay_s % 0.01
+        for _ in range(steps):
+            if not self.running: return
+            time.sleep(0.01)
+        if self.running and rem > 0:
+            time.sleep(rem)
+
     def macro_worker(self):
-        """Фоновый поток, который выполняет нажатия клавиш, пока self.running == True."""
+        """Фоновый поток выполнения макросов."""
         while True:
             if self.running:
-                # Получаем текущую задержку (с обработкой ошибок ввода)
                 try:
                     delay_ms = int(self.delay_var.get())
                     delay_s = delay_ms / 1000.0
                 except ValueError:
-                    delay_s = 0.1 # Значение по умолчанию, если ввели не число
+                    delay_s = 0.1
 
-                mode = self.mode_var.get()
+                # Выполняем ровно 3 строки
+                lines_to_execute = 3
+                executed_lines = 0
 
-                # Определяем, какую последовательность клавиш нажимать
-                if "Обычный" in mode:
-                    sequence = self.all_keys
-                else:
+                while executed_lines < lines_to_execute and self.running:
+                    if not self.macros:
+                        self.running = False
+                        break
+
                     sequence = self.macros[self.current_line]
 
-                # Проходим по последовательности
-                for key in sequence:
+                    # Обновляем UI
+                    self.update_status(f"Работает. Строка №{self.current_line + 1}", "green")
+                    self.update_memory(f"Текущая: {self.current_line + 1} из {len(self.macros)}")
+
+                    for key in sequence:
+                        if not self.running:
+                            break
+                        try:
+                            keyboard.send(key)
+                        except Exception as e:
+                            print(f"Ошибка при нажатии '{key}': {e}")
+
+                        self.smart_sleep(delay_s)
+
                     if not self.running:
-                        break  # Прерываем цикл, если горячую клавишу нажали повторно
+                        break
 
-                    try:
-                        keyboard.send(key) # Отправляем нажатие
-                    except Exception as e:
-                        print(f"Ошибка при нажатии клавиши '{key}': {e}")
+                    # Переход к следующей строке с зацикливанием
+                    self.current_line = (self.current_line + 1) % len(self.macros)
+                    executed_lines += 1
 
-                    # Имплементация "умного" сна (дробим паузу, чтобы моментально реагировать на остановку)
-                    steps = int(delay_s / 0.01)
-                    rem = delay_s % 0.01
-                    for _ in range(steps):
-                        if not self.running: break
-                        time.sleep(0.01)
+                    # Небольшая пауза между строками
+                    if executed_lines < lines_to_execute and self.running:
+                        self.smart_sleep(delay_s)
 
-                    if self.running and rem > 0:
-                        time.sleep(rem)
+                # После выполнения 3 строк автоматически останавливаемся
+                # Если, конечно, не остановили вручную (тогда self.running уже False)
+                if self.running:
+                    self.running = False
+                    self.update_status("Выполнено 3 строки. Остановлен", "blue")
+                    self.update_memory(f"Очередь: Строка {self.current_line + 1} из {len(self.macros)}")
+
             else:
-                # Если макрос выключен, поток просто ждет
                 time.sleep(0.05)
 
     def on_close(self):
-        """Корректное закрытие приложения и снятие глобальных хуков."""
+        """Закрытие приложения."""
         self.running = False
         try:
-            if self.current_hotkey:
-                keyboard.remove_hotkey(self.current_hotkey)
+            if self.current_start_hotkey: keyboard.remove_hotkey(self.current_start_hotkey)
+            if self.current_stop_hotkey: keyboard.remove_hotkey(self.current_stop_hotkey)
         except Exception:
             pass
         self.root.destroy()
